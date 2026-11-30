@@ -25,11 +25,14 @@ class RedactingFormatter(logging.Formatter):
         super().__init__("%(asctime)s %(levelname)s %(name)s: %(message)s")
         self.token = token
         self.flyer_key = str(read_environment().get('FLYER_BOT_KEY') or '')
+        self.yoto_key = str(read_environment().get('YOTO_API_KEY') or '')
 
     def format(self, record):
         text = super().format(record).replace(self.token, "<BOT_TOKEN>")
         if self.flyer_key:
             text = text.replace(self.flyer_key, '<FLYER_BOT_KEY>')
+        if self.yoto_key:
+            text = text.replace(self.yoto_key, '<YOTO_API_KEY>')
         return re.sub(r"\b\d{5,15}:[A-Za-z0-9_-]{20,}\b", "<BOT_TOKEN>", text)
 
 

@@ -73,7 +73,7 @@ def admin_keyboard():
                     [("Реклама", "a:ads"), ("Спонсоры", "a:sponsors")],
                     [("Заготовки выдачи", "a:templates")],
                     [("Файлы", "a:files:0"), ("Диагностика", "a:diagnostics")],
-                    [("Пропуск подписок", "a:mysub"), ("FlyerHubs", "a:flyer")],
+                    [("Пропуск подписок", "a:mysub"), ("Сервисы ОП", "a:flyer")],
                     [("Каналы", "a:channels")],
                     [("Продолжить черновик", "a:resume")])
 
@@ -153,9 +153,6 @@ def build_routers(service):
     async def group_storage_command(message: Message, command: CommandObject):
         if not message.from_user or message.from_user.id not in cfg.admin_ids or message.sender_chat:
             return
-        if db.admin_subscription_enabled(message.from_user.id):
-            if not await service.require_subscription(message.from_user.id, {"kind": "admin"}):
-                return
         if command.command == "id":
             await bot.send_message(message.from_user.id, f"Чат: {message.chat.title}\nID хранилища: {message.chat.id}")
             return
@@ -216,7 +213,7 @@ def build_routers(service):
             await panel(callback, "Эта проверка устарела. Повтори переход из поста или отправь /start.")
             return
         action = pending["action"]
-        if not await service.require_subscription(callback.from_user.id, action):
+        if not await service.require_subscription(callback.from_user.id, action, yoto_verify=True):
             return
         if action["kind"] == "preview":
             await service.preview(callback.from_user.id, action["key"], subscription_checked=True)
@@ -235,7 +232,7 @@ def build_routers(service):
         enabled = db.admin_subscription_enabled(next(iter(cfg.admin_ids)))
         await panel(message, "Пропуск подписок для тебя: "
                              + ("выключен." if enabled else "включён.")
-                             + "\nПропускает каналы и FlyerHubs только для администратора.",
+                             + "\nПропускает обязательные проверки только для администратора.",
                              reply_markup=keyboard([("Включить пропуск" if enabled else "Выключить пропуск", "a:togglemycheck")],
                                                    [("Меню", "a:menu")]))
 
@@ -250,12 +247,20 @@ def build_routers(service):
         text = ('FlyerHubs: ' + ('включён' if cfg.flyer_enabled else 'выключен')
                 + '\nКлюч: ' + ('задан' if cfg.flyer_bot_key else 'не задан')
                 + '\nДля подключения задай FLYER_BOT_KEY и FLYER_ENABLED=1 в .env или окружении, затем перезапусти бота.')
+        text += ('\n\nYoto Files: ' + ('включён' if cfg.yoto_enabled else 'выключен')
+                 + '\nКлюч: ' + ('задан' if cfg.yoto_api_key else 'не задан'))
         if callback.data == 'a:flyer:check':
             try:
                 await service.flyer.get_me()
                 text += '\nAPI: активный бот sub, подключение успешно.'
             except FlyerError as exc:
-                text += '\nAPI: ' + str(exc)
+                text += '\nFlyer API: ' + str(exc)
+            from yoto import YotoError
+            try:
+                await service.yoto.get_me()
+                text += '\nYoto API: подключение успешно.'
+            except YotoError as exc:
+                text += '\nYoto API: ' + str(exc)
         await panel(callback, text, reply_markup=keyboard([('Проверить API', 'a:flyer:check')], [('Назад', 'a:menu')]))
 
     @admin.callback_query(F.data == "a:mysub")

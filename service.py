@@ -11,6 +11,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from content import has_custom_emoji, send_content, url_keyboard, valid_url
 from api import Channels, explain_error, as_dict, private_recipient_unavailable
 from flyer import Flyer, FlyerError
+from yoto import Yoto, YotoError, check_yoto
 
 log = logging.getLogger(__name__)
 
@@ -29,6 +30,7 @@ class Service:
         self.recent = OrderedDict()
         self.alert_times = {}
         self.flyer = Flyer(settings.flyer_bot_key)
+        self.yoto = Yoto(settings.yoto_api_key)
 
     def skips_subscriptions(self, user_id):
         return user_id in self.settings.admin_ids and not self.db.admin_subscription_enabled(user_id)
@@ -95,7 +97,7 @@ class Service:
         return ([item for status, item in results if status == "missing"],
                 [item for status, item in results if status == "error"])
 
-    async def require_subscription(self, user_id, action):
+    async def require_subscription(self, user_id, action, yoto_verify=False):
         if self.skips_subscriptions(user_id):
             self.db.execute('DELETE FROM pending_actions WHERE user_id=?', (user_id,))
             return True
@@ -106,26 +108,43 @@ class Service:
                 flyer_ok = await self.flyer.check(user_id)
             except FlyerError as exc:
                 flyer_ok, flyer_error = False, str(exc)
-        if not missing and not errors and flyer_ok:
+        yoto_ok, yoto_buttons, yoto_state, yoto_error = True, [], 'ok', None
+        previous = self.db.pending(user_id)
+        yoto_ids = action.get('_yoto_ids', (previous or {}).get('action', {}).get('_yoto_ids', []))
+        if self.settings.yoto_enabled:
+            try:
+                yoto_ok, yoto_buttons, yoto_ids, yoto_state = await check_yoto(
+                    self.yoto, user_id, yoto_ids, verify=yoto_verify)
+            except YotoError as exc:
+                yoto_ok, yoto_error = False, str(exc)
+        if not missing and not errors and flyer_ok and yoto_ok:
             self.db.execute("DELETE FROM pending_actions WHERE user_id=?", (user_id,))
             return True
         token = secrets.token_hex(6)
+        action = dict(action)
+        action['_yoto_ids'] = yoto_ids
         self.db.set_pending(user_id, token, action)
         rows = [[InlineKeyboardButton(text=s["title"][:64], url=s["url"])] for s in missing + errors]
         if not flyer_ok and self.settings.flyer_task_url:
-            rows.append([InlineKeyboardButton(text='Задания FlyerHubs', url=self.settings.flyer_task_url)])
+            rows.append([InlineKeyboardButton(text='Подписаться', url=self.settings.flyer_task_url)])
+        rows.extend([[InlineKeyboardButton(text=title, url=url)] for title, url in yoto_buttons])
         rows.append([InlineKeyboardButton(text="Проверить подписку", callback_data=f"sub:{token}")])
         text = ("Для продолжения подпишитесь на указанные каналы, затем нажмите «Проверить подписку»."
                 if not errors else "Некоторые подписки сейчас не удалось проверить. Повторите попытку позднее. Администратор уведомлён.")
-        if not flyer_ok:
-            text = ('Проверка FlyerHubs временно не прошла. Повторите позже; администратор уведомлён.' if flyer_error
-                    else 'Выполните задания FlyerHubs и обязательные подписки, затем нажмите «Проверить подписку».')
+        if flyer_error or yoto_error:
+            text = 'Не удалось проверить подписку. Повторите попытку позже.'
+        elif yoto_state == 'captcha':
+            text = 'Перед использованием бота пройдите проверку и нажмите «Проверить подписку».'
+        else:
+            text = 'Перед использованием бота подпишитесь и нажмите «Проверить подписку».'
         await self.bot.send_message(user_id, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
         if errors:
             await self.notify_admins("Не работает проверка подписок:\n" + "\n".join(
                 f"{s['title']} ({s['chat_id']}): {s['reason']}" for s in errors), category="sponsor_check")
         if flyer_error:
             await self.notify_admins('Ошибка проверки FlyerHubs: ' + flyer_error, category='flyer_check')
+        if yoto_error:
+            await self.notify_admins('Ошибка проверки Yoto Files: ' + yoto_error, category='yoto_check')
         return False
 
     async def deliver(self, user_id, key, subscription_checked=False):

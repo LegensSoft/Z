@@ -94,6 +94,8 @@ class Settings:
     flyer_bot_key: str = field(default='', repr=False)
     flyer_enabled: bool = False
     flyer_task_url: str = ''
+    yoto_api_key: str = field(default='', repr=False)
+    yoto_enabled: bool = False
 
     @classmethod
     def load(cls, path=None):
@@ -122,12 +124,15 @@ class Settings:
         external = frozenset(k for k in ("STORAGE_CHANNEL_ID", "MAIN_CHANNEL_ID") if k in os.environ)
         flyer_key = str(raw.get('FLYER_BOT_KEY') or '').strip()
         flyer_enabled = str(raw.get('FLYER_ENABLED', '1' if flyer_key else '0')).lower().strip() in ('1','true','yes','on')
+        yoto_key = str(raw.get('YOTO_API_KEY') or '').strip()
+        yoto_enabled = str(raw.get('YOTO_ENABLED', '1')).lower().strip() in ('1','true','yes','on')
         task_url = str(raw.get('FLYER_TASK_URL') or '').strip()
         if task_url and (urlsplit(task_url).scheme != 'https' or not urlsplit(task_url).hostname):
             raise ValueError('FLYER_TASK_URL должен быть полной HTTPS-ссылкой')
         return cls(token, frozenset({int(admin)}), **values, channel_custom_emoji=emoji,
                    download_cooldown_seconds=cooldown, path=path, warnings=warnings, external_channels=external,
-                   flyer_bot_key=flyer_key, flyer_enabled=flyer_enabled, flyer_task_url=task_url)
+                   flyer_bot_key=flyer_key, flyer_enabled=flyer_enabled, flyer_task_url=task_url,
+                   yoto_api_key=yoto_key, yoto_enabled=yoto_enabled)
 
     def save_channels(self, storage=None, main=None):
         new_storage = self.storage_channel_id if storage is None else channel_ref(storage)

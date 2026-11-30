@@ -48,9 +48,16 @@ class SubscriptionGate(BaseMiddleware):
         # Единственная служебная возможность выключить проверку ДЛЯ СЕБЯ:
         # доступна только администратору, даже когда он не подписан.
         command = (event.text or "").split(maxsplit=1)[0].split("@")[0] if not callback and event.text else ""
-        if is_admin and (command in ("/mysub", "/admin", "/diag", "/cancel") or
-                         (callback and (event.data or "") in ("a:mysub", "a:togglemycheck", "a:flyer", "a:flyer:check"))):
-            return await handler(event, data)
+        if is_admin:
+            state = data.get('raw_state')
+            if state is None and data.get('state') is not None:
+                state = await data['state'].get_state()
+            admin_flow = isinstance(state, str) and state.split(':', 1)[0] in (
+                'PostFlow', 'AdFlow', 'SponsorFlow', 'FileFlow', 'TemplateFlow', 'ChannelFlow')
+            if (command in ('/mysub', '/admin', '/diag', '/cancel', '/resume') or
+                    (callback and (event.data or '').startswith('a:')) or
+                    (not callback and command != '/start' and admin_flow)):
+                return await handler(event, data)
         if is_admin and not self.service.db.admin_subscription_enabled(user.id):
             data["subscription_checked"] = True
             return await handler(event, data)
