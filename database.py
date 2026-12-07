@@ -54,6 +54,11 @@ class Database:
                 chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, file_key TEXT NOT NULL,
                 PRIMARY KEY(chat_id, message_id)
             );
+            CREATE TABLE IF NOT EXISTS blocked_channels (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, identity TEXT NOT NULL UNIQUE,
+                display TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+            CREATE TABLE IF NOT EXISTS yoto_pending (
+                user_id INTEGER PRIMARY KEY, tasks TEXT NOT NULL, created_at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS pending_actions (
                 user_id INTEGER PRIMARY KEY, token TEXT NOT NULL, action TEXT NOT NULL,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP

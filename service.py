@@ -1,6 +1,7 @@
 """Проверки подписок, выдача файлов и синхронизация публикаций."""
 import asyncio
 import logging
+import json
 import secrets
 import time
 from collections import OrderedDict
@@ -11,6 +12,8 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from content import has_custom_emoji, send_content, url_keyboard, valid_url
 from api import Channels, explain_error, as_dict, private_recipient_unavailable
 from flyer import Flyer, FlyerError
+from yoto import Yoto, YotoError
+import blocked_channels
 
 log = logging.getLogger(__name__)
 
@@ -29,6 +32,7 @@ class Service:
         self.recent = OrderedDict()
         self.alert_times = {}
         self.flyer = Flyer(settings.flyer_bot_key)
+        self.yoto = Yoto(settings.yoto_api_key)
 
     def skips_subscriptions(self, user_id):
         return user_id in self.settings.admin_ids and not self.db.admin_subscription_enabled(user_id)
@@ -74,7 +78,7 @@ class Service:
             return [], []
         # Каждое действие — новая проверка реальной подписки. Запросы к разным
         # спонсорам выполняем параллельно (не более трёх за раз).
-        sponsors = self.db.sponsors()
+        sponsors = [s for s in self.db.sponsors() if not (blocked_channels.blocked(self.db, s["chat_id"]) or blocked_channels.blocked(self.db, s["url"]))]
         semaphore = asyncio.Semaphore(3)
 
         async def check(sponsor):
@@ -95,6 +99,89 @@ class Service:
         return ([item for status, item in results if status == "missing"],
                 [item for status, item in results if status == "error"])
 
+    async def yoto_gate(self, user_id):
+        """Return (passed, [(label,url)], error); cache exactly the shown block."""
+        if not self.settings.yoto_enabled:
+            return True, [], None
+        now = int(time.time())
+        row = self.db.one('SELECT tasks,created_at FROM yoto_pending WHERE user_id=?', (user_id,))
+        if row and now - row['created_at'] < 900:
+            try:
+                saved = json.loads(row['tasks'])
+                if not isinstance(saved, list): raise ValueError()
+            except (TypeError, ValueError):
+                raise YotoError('Повреждён сохранённый список заданий') from None
+            if any(not isinstance(t,dict) or not isinstance(t.get('id'),str) or not isinstance(t.get('link'),str) or not isinstance(t.get('title'),str) for t in saved):
+                raise YotoError('Повреждён сохранённый список заданий')
+            saved = [t for t in saved if not blocked_channels.blocked(self.db, t['link'])]
+            if not saved:
+                return True, [], None
+            # Yoto accepts at most 20 IDs per request. Persist completed
+            # chunks immediately so a later network error cannot lose progress.
+            batches = [saved[i:i+20] for i in range(0, len(saved), 20)]
+            for batch in batches:
+                result = await self.yoto.check(user_id, [t['id'] for t in batch])
+                if result.get('status') == 'captcha_required':
+                    return self._yoto_captcha(result)
+                if result.get('status') != 'ok' or not isinstance(result.get('results'), list):
+                    raise YotoError('Yoto вернул неверный статус проверки')
+                items = result['results']
+                expected = {t['id'] for t in batch}
+                if len(items) != len(expected) or any(not isinstance(x,dict) or x.get('id') not in expected for x in items) or len({x['id'] for x in items}) != len(expected):
+                    raise YotoError('Yoto вернул неполные результаты проверки')
+                if any(x.get('state') in ('unknown','not_found') for x in items):
+                    self.db.execute('DELETE FROM yoto_pending WHERE user_id=?', (user_id,))
+                    return await self.yoto_gate(user_id)
+                if any(type(x.get('completed')) is not bool or x.get('state') not in ('completed','not_completed') or x['completed'] != (x['state']=='completed') for x in items):
+                    raise YotoError('Yoto вернул некорректный результат задания')
+                completed_ids = {x['id'] for x in items if x['completed']}
+                saved = [t for t in saved if t['id'] not in completed_ids]
+                self.db.execute('UPDATE yoto_pending SET tasks=? WHERE user_id=?', (json.dumps(saved, ensure_ascii=False), user_id))
+            if not saved:
+                self.db.execute('UPDATE yoto_pending SET tasks=? WHERE user_id=?', ('[]', user_id))
+                return True, [], None
+            self.db.execute('UPDATE yoto_pending SET tasks=? WHERE user_id=?', (json.dumps(saved, ensure_ascii=False), user_id))
+            return False, [(t['title'],t['link']) for t in saved], None
+        self.db.execute('DELETE FROM yoto_pending WHERE user_id=?', (user_id,))
+        result = await self.yoto.tasks(user_id)
+        if result.get('status') == 'captcha_required':
+            return self._yoto_captcha(result)
+        if result.get('status') != 'ok' or not isinstance(result.get('tasks'), list):
+            raise YotoError('Yoto вернул неверный список заданий')
+        tasks = []
+        for task in result['tasks']:
+            if not isinstance(task, dict) or task.get('status') not in ('completed','not_completed'):
+                raise YotoError('Yoto вернул некорректное задание')
+            if task['status'] == 'completed': continue
+            task_id, link, title = task.get('id'), task.get('link'), task.get('title')
+            if not isinstance(task_id,str) or not task_id or len(task_id)>200 or not isinstance(link,str) or not isinstance(title,str):
+                raise YotoError('Yoto вернул неполное задание')
+            try:
+                valid_url(link)
+                if not link.startswith('https://'): raise ValueError()
+            except ValueError:
+                raise YotoError('Yoto вернул некорректную ссылку') from None
+            if not blocked_channels.blocked(self.db,link):
+                tasks.append({'id':task_id,'link':link,'title':title[:64] or 'Задание Yoto'})
+        if len(tasks)>50 or len({t['id'] for t in tasks})!=len(tasks):
+            raise YotoError('Yoto вернул слишком много или повторяющиеся задания')
+        if not tasks:
+            self.db.execute('INSERT OR REPLACE INTO yoto_pending(user_id,tasks,created_at) VALUES(?,?,?)', (user_id,'[]',now))
+            return True, [], None
+        self.db.execute('INSERT OR REPLACE INTO yoto_pending(user_id,tasks,created_at) VALUES(?,?,?)', (user_id,json.dumps(tasks,ensure_ascii=False),now))
+        return False, [(t['title'],t['link']) for t in tasks], None
+
+    @staticmethod
+    def _yoto_captcha(result):
+        captcha = result.get('captcha')
+        link = captcha.get('link') if isinstance(captcha,dict) else None
+        try:
+            if not isinstance(link,str) or not link.startswith('https://'): raise ValueError()
+            valid_url(link)
+        except ValueError:
+            raise YotoError('Yoto вернул некорректную ссылку проверки') from None
+        return False, [('Пройти проверку Yoto',link)], None
+
     async def require_subscription(self, user_id, action):
         if self.skips_subscriptions(user_id):
             self.db.execute('DELETE FROM pending_actions WHERE user_id=?', (user_id,))
@@ -106,24 +193,35 @@ class Service:
                 flyer_ok = await self.flyer.check(user_id)
             except FlyerError as exc:
                 flyer_ok, flyer_error = False, str(exc)
-        if not missing and not errors and flyer_ok:
+        yoto_ok, yoto_rows, yoto_error = True, [], None
+        try:
+            yoto_ok, yoto_rows, yoto_error = await self.yoto_gate(user_id)
+        except YotoError as exc:
+            yoto_ok, yoto_error = False, str(exc)
+        if not missing and not errors and flyer_ok and yoto_ok:
             self.db.execute("DELETE FROM pending_actions WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM yoto_pending WHERE user_id=?", (user_id,))
             return True
         token = secrets.token_hex(6)
         self.db.set_pending(user_id, token, action)
         rows = [[InlineKeyboardButton(text=s["title"][:64], url=s["url"])] for s in missing + errors]
         if not flyer_ok and self.settings.flyer_task_url:
             rows.append([InlineKeyboardButton(text='Задания FlyerHubs', url=self.settings.flyer_task_url)])
+        rows.extend([[InlineKeyboardButton(text=label, url=url)] for label,url in yoto_rows])
         rows.append([InlineKeyboardButton(text="Проверить подписку", callback_data=f"sub:{token}")])
         text = ("Для продолжения подпишитесь на указанные каналы, затем нажмите «Проверить подписку»."
                 if not errors else "Некоторые подписки сейчас не удалось проверить. Повторите попытку позднее. Администратор уведомлён.")
         if not flyer_ok:
             text = ('Проверка FlyerHubs временно не прошла. Повторите позже; администратор уведомлён.' if flyer_error
                     else 'Выполните задания FlyerHubs и обязательные подписки, затем нажмите «Проверить подписку».')
+        if not yoto_ok:
+            text = ('Проверка Yoto временно недоступна. Повторите позже.' if yoto_error else 'Выполните задания и нажмите «Проверить подписку».')
         await self.bot.send_message(user_id, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
         if errors:
             await self.notify_admins("Не работает проверка подписок:\n" + "\n".join(
                 f"{s['title']} ({s['chat_id']}): {s['reason']}" for s in errors), category="sponsor_check")
+        if yoto_error:
+            await self.notify_admins('Ошибка проверки Yoto: ' + yoto_error, category='yoto_check')
         if flyer_error:
             await self.notify_admins('Ошибка проверки FlyerHubs: ' + flyer_error, category='flyer_check')
         return False

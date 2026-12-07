@@ -17,6 +17,7 @@ from content import deep_link, has_custom_emoji, save_emoji_source, send_content
 from advertising import AudienceRegistry, AdsBroadcaster, ad_keyboard, send_ad, validate_ad
 from api import explain_error
 from settings import channel_ref
+import blocked_channels
 from access import SubscriptionGate
 from delivery import PrivateChatGuard
 from ui import panel, chat_id_of
@@ -38,6 +39,10 @@ class AdFlow(StatesGroup):
     buttons = State()
     confirm = State()
     title = State()
+
+
+class BlockChannelFlow(StatesGroup):
+    target = State()
 
 
 class SponsorFlow(StatesGroup):
@@ -74,7 +79,8 @@ def admin_keyboard():
                     [("Заготовки выдачи", "a:templates")],
                     [("Файлы", "a:files:0"), ("Диагностика", "a:diagnostics")],
                     [("Пропуск подписок", "a:mysub"), ("FlyerHubs", "a:flyer")],
-                    [("Каналы", "a:channels")],
+                    [("Каналы", "a:channels"), ("Блокировка каналов", "a:blocked")],
+                    [("Yoto", "a:yoto")],
                     [("Продолжить черновик", "a:resume")])
 
 
@@ -235,7 +241,7 @@ def build_routers(service):
         enabled = db.admin_subscription_enabled(next(iter(cfg.admin_ids)))
         await panel(message, "Пропуск подписок для тебя: "
                              + ("выключен." if enabled else "включён.")
-                             + "\nПропускает каналы и FlyerHubs только для администратора.",
+                             + "\nПропускает каналы, FlyerHubs и Yoto только для администратора.",
                              reply_markup=keyboard([("Включить пропуск" if enabled else "Выключить пропуск", "a:togglemycheck")],
                                                    [("Меню", "a:menu")]))
 
@@ -257,6 +263,63 @@ def build_routers(service):
             except FlyerError as exc:
                 text += '\nAPI: ' + str(exc)
         await panel(callback, text, reply_markup=keyboard([('Проверить API', 'a:flyer:check')], [('Назад', 'a:menu')]))
+
+    async def blocked_panel(event):
+        rows = db.all('SELECT id,display FROM blocked_channels ORDER BY id DESC LIMIT 50')
+        buttons = [[('Разблокировать: ' + row['display'][:38], f"a:unblock:{row['id']}")] for row in rows]
+        buttons.extend([[('Заблокировать канал', 'a:blocked:add')], [('Назад', 'a:menu')]])
+        await panel(event, 'Блокировки действуют для собственных спонсоров и заданий Yoto. В FlyerHubs каналы исключаются в кабинете сервиса.', reply_markup=keyboard(*buttons))
+
+    @admin.callback_query(F.data == 'a:blocked')
+    async def blocked_list(callback: CallbackQuery):
+        await callback.answer()
+        await blocked_panel(callback)
+
+    @admin.callback_query(F.data == 'a:blocked:add')
+    async def blocked_add(callback: CallbackQuery, state: FSMContext):
+        await callback.answer()
+        await state.set_state(BlockChannelFlow.target)
+        await panel(callback, 'Пришли @канал, ID канала или полную HTTPS-ссылку.', reply_markup=cancel_keyboard())
+
+    @admin.message(BlockChannelFlow.target)
+    async def blocked_target(message: Message, state: FSMContext):
+        try:
+            if isinstance(message.forward_origin, MessageOriginChannel):
+                value = str(message.forward_origin.chat.id)
+            else:
+                value = (message.text or '').strip()
+            identity = blocked_channels.normalize(value)
+            db.execute('INSERT OR IGNORE INTO blocked_channels(identity,display) VALUES(?,?)', (identity,value[:200]))
+        except ValueError as exc:
+            await panel(message, str(exc), reply_markup=cancel_keyboard())
+            return
+        await state.clear()
+        await blocked_panel(message)
+
+    @admin.callback_query(F.data.startswith('a:unblock:'))
+    async def blocked_remove(callback: CallbackQuery):
+        try:
+            ident = int(callback.data.rsplit(':',1)[1])
+        except (ValueError,TypeError):
+            await callback.answer('Неверная запись'); return
+        db.execute('DELETE FROM blocked_channels WHERE id=?',(ident,))
+        await callback.answer('Разблокировано')
+        await blocked_panel(callback)
+
+    @admin.callback_query(F.data.in_({'a:yoto', 'a:yoto:check'}))
+    async def yoto_status(callback: CallbackQuery):
+        await callback.answer()
+        from yoto import YotoError
+        text = ('Yoto: ' + ('включён' if cfg.yoto_enabled else 'выключен')
+                + '\nКлюч: ' + ('задан' if cfg.yoto_api_key else 'не задан')
+                + '\nНастрой YOTO_API_KEY и YOTO_ENABLED=1 в окружении и перезапусти бота.')
+        if callback.data == 'a:yoto:check':
+            try:
+                await service.yoto.get_me()
+                text += '\nAPI: подключение успешно.'
+            except YotoError as exc:
+                text += '\nAPI: ' + str(exc)
+        await panel(callback, text, reply_markup=keyboard([('Проверить API','a:yoto:check')],[('Назад','a:menu')]))
 
     @admin.callback_query(F.data == "a:mysub")
     async def own_subscription_menu(callback: CallbackQuery):

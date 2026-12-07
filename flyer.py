@@ -24,7 +24,7 @@ class Flyer:
                 raise FlyerError('Ошибка сети или ответа FlyerHubs') from exc
             if not isinstance(result, dict):
                 raise FlyerError('FlyerHubs вернул неверный формат ответа')
-            if result.get('error') or result.get('warning'):
+            if result.get('error'):
                 raise FlyerError('FlyerHubs отклонил запрос. Проверьте ключ и статус бота в кабинете.')
             return result
         if self.session is not None:
@@ -32,8 +32,11 @@ class Flyer:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12, connect=5)) as session:
             return await send(session)
 
-    async def check(self, user_id, language='ru'):
-        result = await self.request('/check', {'user_id': user_id, 'language_code': language or 'ru'})
+    async def check(self, user_id, language=None):
+        data = {'user_id': user_id}
+        if language:
+            data['language_code'] = language
+        result = await self.request('/check', data)
         if type(result.get('skip')) is not bool:
             raise FlyerError('FlyerHubs /check: отсутствует логический skip')
         return result['skip']

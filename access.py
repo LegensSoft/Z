@@ -48,6 +48,11 @@ class SubscriptionGate(BaseMiddleware):
         # Единственная служебная возможность выключить проверку ДЛЯ СЕБЯ:
         # доступна только администратору, даже когда он не подписан.
         command = (event.text or "").split(maxsplit=1)[0].split("@")[0] if not callback and event.text else ""
+        state = data.get('state')
+        if is_admin and state is not None and await state.get_state() == 'BlockChannelFlow:target':
+            return await handler(event, data)
+        if is_admin and callback and (event.data or '').startswith(('a:blocked', 'a:unblock:', 'a:yoto')):
+            return await handler(event, data)
         if is_admin and (command in ("/mysub", "/admin", "/diag", "/cancel") or
                          (callback and (event.data or "") in ("a:mysub", "a:togglemycheck", "a:flyer", "a:flyer:check"))):
             return await handler(event, data)
